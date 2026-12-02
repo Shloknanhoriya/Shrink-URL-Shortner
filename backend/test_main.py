@@ -15,7 +15,8 @@ def test_create_and_redirect():
     r = client.post("/api/links", json={"url": "https://example.com/a/long/path"})
     assert r.status_code == 201
     data = r.json()
-    assert len(data["code"]) == 6
+    # New sequential codes are 7 characters
+    assert len(data["code"]) == 7
 
     redirect = client.get(f"/{data['code']}", follow_redirects=False)
     assert redirect.status_code == 307
