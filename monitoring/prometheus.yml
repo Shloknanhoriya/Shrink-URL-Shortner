@@ -1,0 +1,30 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Auto-discover all containers of the compose "api" service (any replica count).
+  # Targets each replica's private IP directly, so per-replica metrics are
+  # collected, not just the load-balanced view.
+  - job_name: shortener-api
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        filters:
+          - name: label
+            values: ["com.docker.compose.service=api"]
+    relabel_configs:
+      # Docker SD exposes the per-network container IP as __meta_docker_network_ip
+      # (there is no __meta_docker_container_private_ip label).
+      - source_labels: [__meta_docker_network_ip]
+        target_label: __address__
+        replacement: ${1}:8000
+      - source_labels: [__meta_docker_container_name]
+        regex: /(.*)
+        target_label: instance
+        replacement: $1
+
+  # No nginx job on purpose: scraping nginx:80/metrics would just re-fetch the
+  # load-balanced API's metrics under an nginx job label (nginx has no native
+  # Prometheus endpoint). Connection-level nginx stats would need the
+  # nginx-prometheus-exporter sidecar - see remaining work in PROGRESS.md.

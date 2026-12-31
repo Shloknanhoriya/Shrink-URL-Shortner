@@ -4,3 +4,11 @@ dist/
 __pycache__/
 .pytest_cache/
 *.db
+
+# macOS metadata
+.DS_Store
+
+# Environment secrets
+.env
+.env.*
+!.env.example
