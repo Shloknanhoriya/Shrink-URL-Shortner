@@ -1,6 +1,6 @@
 # Shrink — URL Shortener
 
-https://shrink-url-shortner.up.railway.app/
+https://shrink-url-shortener-nbfy.onrender.com/
 
 A small full-stack URL shortener: **FastAPI + SQLite** backend, **React + Vite** frontend.
 
