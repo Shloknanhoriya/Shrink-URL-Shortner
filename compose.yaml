@@ -36,14 +36,21 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # No host port here: with multiple replicas a fixed host port would collide.
+    # Nginx and Prometheus reach replicas over the Docker network. For direct
+    # API access during single-replica development use:
+    #   docker compose -f compose.yaml -f compose.dev.yaml up -d --scale api=1
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/shortener
       REDIS_URL: redis://redis:6379/0
       BASE_URL: http://localhost:8080
       ENVIRONMENT: development
       LOG_FORMAT: json
+      # Uvicorn access log off: one synchronous stderr write per request on the
+      # event loop. Nginx still logs every request (status + upstream time),
+      # uvicorn.error logs and Prometheus metrics are unaffected.
+      # Rollback: set to "1" (or delete this line).
+      ACCESS_LOG: "0"
       CORS_ORIGINS: http://localhost:3000,http://localhost:5173
       # The dedicated worker container flushes clicks; don't do it in-process too
       ANALYTICS_WORKER_ENABLED: "false"
@@ -57,6 +64,11 @@ services:
         condition: service_healthy
     volumes:
       - ./frontend/dist:/app/frontend/dist:ro
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 384M
 
   worker:
     build:

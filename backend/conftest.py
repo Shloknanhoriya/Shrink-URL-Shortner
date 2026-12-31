@@ -90,7 +90,35 @@ class MockRedis:
                 self.expiry[marker] = ttl
                 return 1
             return 0
+        if "-- RATE-LIMIT" in script:
+            # Mirror the real sliding-window script: prune members older than
+            # 1s, count, and either reject (-1) or record and return remaining.
+            key = keys_and_args[0]
+            limit = int(keys_and_args[1])
+            now = float(keys_and_args[2])
+            member = keys_and_args[3]
+            window = self.sorted_sets[key]
+            for m, score in list(window.items()):
+                if score <= now - 1:
+                    del window[m]
+            count = len(window)
+            if count >= limit:
+                return -1
+            window[member] = now
+            return limit - count
         raise NotImplementedError("MockRedis.eval: unknown script")
+
+    def register_script(self, script):
+        """Match redis-py: return a callable script bound to this client."""
+        mock = self
+
+        class _MockScript:
+            registered_client = mock
+
+            async def __call__(self, keys=None, args=None):
+                return await mock.eval(script, len(keys or []), *(keys or []), *(args or []))
+
+        return _MockScript()
 
     def scan_iter(self, match=None):
         async def _gen():

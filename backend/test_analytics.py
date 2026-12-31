@@ -168,3 +168,37 @@ def test_recovery_skips_in_flight_batches(mock_redis, mock_pool):
     assert asyncio.run(recover_orphaned_batches(mock_redis, mock_pool)) == 0
     assert mock_pool.conn.links[code]["clicks"] == 0
     assert mock_redis.hashes[batch_key] == {code: 2}  # untouched
+
+
+def test_worker_loop_recovers_expired_claim_at_runtime(mock_redis, mock_pool, monkeypatch):
+    """A flusher that dies mid-flight leaves an orphaned batch; its claim
+    marker eventually expires. Recovery must happen while the worker keeps
+    running (periodic sweep), not only at worker startup."""
+    from types import SimpleNamespace
+
+    from app import analytics
+
+    code = "expired7"
+    _make_link(mock_pool, code)
+    batch_key = _batch_key("ghost12")
+    mock_redis.hashes[batch_key] = {code: 4}
+    # No claim marker at all == TTL long expired.
+
+    stub = SimpleNamespace(
+        analytics_flush_interval_seconds=0.05,
+        analytics_recovery_interval_seconds=0.1,
+    )
+    monkeypatch.setattr(analytics, "get_settings", lambda: stub)
+    analytics._shutdown.clear()
+
+    async def scenario():
+        task = asyncio.create_task(analytics.analytics_worker(mock_redis, mock_pool))
+        await asyncio.sleep(0.4)
+        analytics._shutdown.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert mock_pool.conn.links[code]["clicks"] == 4
+    assert batch_key not in mock_redis.hashes
+    assert not _leftover_batch_keys(mock_redis)

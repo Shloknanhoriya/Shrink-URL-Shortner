@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     # Analytics
     analytics_batch_size: int = 1000
     analytics_flush_interval_seconds: int = 5
+    # Sweep for orphaned click batches (flusher died mid-flight, claim marker
+    # expired) while the worker keeps running, not only at startup.
+    analytics_recovery_interval_seconds: int = 60
     # Run the click-flush loop inside the API process. Disable when a dedicated
     # worker container handles flushing (see compose.yaml).
     analytics_worker_enabled: bool = True

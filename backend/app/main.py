@@ -1,5 +1,6 @@
 """URL Shortener - FastAPI application with PostgreSQL, Redis cache, and buffered analytics."""
 
+import asyncio
 import json
 import logging
 import os
@@ -21,8 +22,8 @@ from prometheus_client import (
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.db import init_pool, close_pool, acquire, init_db
-from app.cache import init_redis, close_redis, get_url, set_url, delete_url, set_negative_cache, check_negative_cache, get_miss_lock, release_miss_lock, increment_click, get_pending_clicks
+from app.db import init_pool, close_pool, acquire, init_db, get_pool
+from app.cache import init_redis, close_redis, get_redis, get_url, set_url, delete_url, set_negative_cache, check_negative_cache, get_miss_lock, release_miss_lock, increment_click, get_pending_clicks
 from app.codes import generate_code, reserve_code, is_legacy_code, encode_base62
 from app.security import validate_url, validate_alias, check_rate_limit, get_client_ip
 from app.analytics import start_analytics_worker, stop_analytics_worker, get_total_clicks, flush_pending_clicks
@@ -72,21 +73,52 @@ REQUEST_LATENCY = Histogram(
 IN_FLIGHT = Gauge("http_requests_in_progress", "Requests currently being served", ["method"])
 REDIRECTS_TOTAL = Counter("redirects_total", "Successful redirects served")
 LINKS_CREATED_TOTAL = Counter("links_created_total", "Short links created")
+DB_POOL_SIZE = Gauge("db_pool_size", "AsyncPG pool size (open connections)")
+DB_POOL_IDLE = Gauge("db_pool_idle", "Idle connections in the AsyncPG pool")
+ANALYTICS_PENDING = Gauge(
+    "analytics_pending_clicks", "Click counts buffered in Redis, not yet flushed"
+)
+EVENT_LOOP_LAG = Gauge(
+    "event_loop_lag_seconds",
+    "Worst-case event-loop lag in the last sampling interval (how late the "
+    "loop resumed a 1s asyncio.sleep; healthy is well under 10ms)",
+)
+_LOOP_LAG_INTERVAL = 1.0
+
+
+async def _loop_lag_sampler() -> None:
+    """Sample event-loop lag once per interval.
+
+    Schedules a sleep and measures how late the loop resumes it - the drift is
+    the worst blocking/lag in that window. One timer per process, no per-request
+    cost.
+    """
+    while True:
+        start = time.perf_counter()
+        await asyncio.sleep(_LOOP_LAG_INTERVAL)
+        EVENT_LOOP_LAG.set(time.perf_counter() - start - _LOOP_LAG_INTERVAL)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
     settings = get_settings()
-    await init_pool()
-    await init_redis()
     await init_db()
+    await init_redis()
     await start_analytics_worker()
-    yield
-    # Shutdown
-    await stop_analytics_worker()
-    await close_redis()
-    await close_pool()
+    lag_sampler = asyncio.create_task(_loop_lag_sampler())
+    try:
+        yield
+    finally:
+        # Shutdown
+        lag_sampler.cancel()
+        try:
+            await lag_sampler
+        except asyncio.CancelledError:
+            pass
+        await stop_analytics_worker()
+        await close_redis()
+        await close_pool()
 
 
 app = FastAPI(title="URL Shortener", lifespan=lifespan)
@@ -186,9 +218,13 @@ async def metrics_middleware(request: Request, call_next):
 
 
 def _route_path(request: Request) -> str:
-    """Low-cardinality route template (e.g. /api/links/{code}); raw path as fallback."""
+    """Low-cardinality route template (e.g. /api/links/{code}).
+
+    Unmatched requests (no route) are folded into a constant label: raw paths
+    would explode label cardinality under scanning/malformed traffic.
+    """
     route = request.scope.get("route")
-    return route.path if route is not None else request.url.path
+    return route.path if route is not None else "unmatched"
 
 
 # ---------- helpers ----------
@@ -218,6 +254,18 @@ async def ready():
 @app.get("/metrics")
 async def metrics():
     """Prometheus-compatible metrics endpoint."""
+    # Best-effort gauges: pool saturation and the buffered-click backlog.
+    try:
+        pool = get_pool()
+        DB_POOL_SIZE.set(pool.get_size())
+        DB_POOL_IDLE.set(pool.get_idle_size())
+    except Exception:
+        pass
+    try:
+        pending = await get_redis().hgetall("clicks:pending")
+        ANALYTICS_PENDING.set(sum(int(v) for v in pending.values()))
+    except Exception:
+        pass
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 

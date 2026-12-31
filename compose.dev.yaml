@@ -1,0 +1,8 @@
+# Direct API access for single-replica development. NOT auto-loaded by
+# `docker compose up` - opt in explicitly:
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d --scale api=1
+# The --scale api=1 matters: both replicas would otherwise fight over 8000.
+services:
+  api:
+    ports:
+      - "8000:8000"

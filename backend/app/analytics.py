@@ -21,11 +21,13 @@ Protocol (safe with concurrent flushers and across crashes):
 
 import asyncio
 import logging
+import time
 import uuid
 from typing import Optional
 
 import redis.asyncio as redis
 import asyncpg
+from prometheus_client import Counter, Histogram
 
 from app import cache
 from app.config import get_settings
@@ -37,6 +39,21 @@ PENDING_KEY = "clicks:pending"
 BATCH_PREFIX = "clicks:batch:"
 CLAIM_PREFIX = "clicks:claim:"
 CLAIM_TTL_SECONDS = 120
+
+FLUSH_BATCHES = Counter(
+    "analytics_flush_batches_total", "Click batches applied to PostgreSQL"
+)
+FLUSH_ERRORS = Counter(
+    "analytics_flush_errors_total", "Batch flush failures (restored or left for recovery)"
+)
+FLUSH_RESTORES = Counter(
+    "analytics_flush_restores_total", "Failed batches restored to the pending queue"
+)
+BATCH_SIZE = Histogram(
+    "analytics_batch_codes",
+    "Distinct short codes per applied batch",
+    buckets=(1, 2, 5, 10, 25, 50, 100, 250, 500, 1000),
+)
 
 _worker_task: Optional[asyncio.Task] = None
 _shutdown = asyncio.Event()
@@ -98,6 +115,7 @@ async def _restore_batch(redis_client: redis.Redis, batch_key: str, marker_key: 
         # Re-check existence: another recovery may have handled it already.
         if await redis_client.exists(batch_key):
             await redis_client.eval(_RESTORE_SCRIPT, 3, batch_key, PENDING_KEY, marker_key)
+            FLUSH_RESTORES.inc()
     except Exception:
         # Leave the batch key in place - startup recovery will re-process it.
         logger.exception("Could not restore batch %s; leaving it for recovery", batch_key)
@@ -170,10 +188,13 @@ async def _flush_batch(redis_client: redis.Redis, pg_pool: asyncpg.Pool, batch_k
                 )
 
         await redis_client.delete(batch_key, marker_key)
+        FLUSH_BATCHES.inc()
+        BATCH_SIZE.observe(len(clicks))
         logger.info("Flushed %d click updates (batch %s)", len(clicks), batch_id)
         return len(clicks)
 
     except Exception:
+        FLUSH_ERRORS.inc()
         logger.exception("Failed to flush batch %s", batch_key)
         await _recover_failed_batch(redis_client, pg_pool, batch_key, marker_key, batch_id)
         return 0
@@ -230,6 +251,11 @@ async def recover_orphaned_batches(redis_client: redis.Redis, pg_pool: asyncpg.P
 async def analytics_worker(redis_client: redis.Redis, pg_pool: asyncpg.Pool) -> None:
     """Background worker that periodically flushes pending clicks to PostgreSQL."""
     settings = get_settings()
+    recovery_every = max(
+        settings.analytics_recovery_interval_seconds,
+        settings.analytics_flush_interval_seconds,
+    )
+    last_recovery = time.monotonic()
 
     try:
         while not _shutdown.is_set():
@@ -251,6 +277,17 @@ async def analytics_worker(redis_client: redis.Redis, pg_pool: asyncpg.Pool) -> 
                 raise
             except Exception:
                 logger.exception("Analytics flush cycle failed")
+
+            # Periodic sweep: a flusher that died mid-flight leaves an orphaned
+            # batch whose claim marker expires after CLAIM_TTL_SECONDS. Startup
+            # recovery alone would leave those clicks pending until the next
+            # restart; sweep instead so a long-lived worker self-heals.
+            if time.monotonic() - last_recovery >= recovery_every:
+                last_recovery = time.monotonic()
+                try:
+                    await recover_orphaned_batches(redis_client, pg_pool)
+                except Exception:
+                    logger.exception("Periodic batch recovery failed")
     finally:
         # Best-effort final flush so shutdown does not delay pending counts.
         try:
